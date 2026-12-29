@@ -152,7 +152,8 @@
   <main class="page">
     <div class="meta"><span id="count"></span><span id="openCount"></span></div>
     <div class="grid" id="grid"></div>
-    <div class="empty" id="empty" hidden>কোনো অ্যাপ পাওয়া যায়নি।</div>
+    <div class="empty" id="empty" hidden><p id="emptyText"></p><button class="btn" id="reload" hidden style="margin-top:12px">আবার চেষ্টা করুন</button></div>
+    <p class="note" id="stale" hidden>সার্ভারে সংযোগ হয়নি, তাই আগের সংরক্ষিত তালিকা দেখাচ্ছে।</p>
     <div class="foot" id="foot"></div>
   </main>
 </div>
@@ -219,11 +220,8 @@
           <div class="tools">
             <button class="btn" id="exp">তালিকা এক্সপোর্ট</button>
             <button class="btn" id="imp">ইমপোর্ট</button>
-            <button class="btn" id="pushAll" hidden>সার্ভারে পাঠান</button>
-            <button class="btn" id="copyCfg">কোড কপি করুন</button>
-            <button class="btn dng" id="reset">ডিফল্টে ফেরান</button>
           </div>
-          <p class="note" id="bkNote">এই তালিকা শুধু এই ব্রাউজারে সংরক্ষিত থাকে। অন্য ডিভাইসে একই তালিকা পেতে "কোড কপি করুন" দিয়ে কোডটি index.html-এর <code>DEFAULT_APPS</code>-এ বসান।</p>
+          <p class="note">তালিকা Google Sheet-এ থাকে, তাই সব ডিভাইসে একই দেখায়।</p>
           <input type="file" id="file" accept="application/json" hidden>
         </section>
       </div>
@@ -248,68 +246,66 @@
 <script>
 /* ═════════════ কনফিগ ═════════════ */
 const BRAND = "Parvez Hub";
+/* পাতাটি Apps Script থেকে খোলা হলে true */
+const GAS = !!(window.google && google.script && google.script.run);
 /* উপরের ডান কোণে অ্যাডমিন আইকন দেখাবে কিনা (false দিলে শুধু #admin লিংকে ঢোকা যাবে) */
 const SHOW_ADMIN_ICON = true;
-/* সব ডিভাইসে একই তালিকা পেতে এখানে Google Apps Script ওয়েব অ্যাপের /exec লিংক দিন (Code.gs দেখুন)।
-   খালি রাখলে তালিকা শুধু প্রতিটি ব্রাউজারে আলাদা সংরক্ষিত হবে। */
-const API_URL = "https://script.google.com/macros/s/AKfycbwHCA-lYSDPp8AICOIfH19rchUdqYIInmBMMwaOW9JWrXPeVNdYSEySTVPuteEKjQnX/exec?hub=1";
+/* Parvez Hub প্রজেক্টের ওয়েব অ্যাপ /exec লিংক এখানে বসান */
+const API_URL = "PASTE_HUB_EXEC_URL";
 /* সাইটের পাথে কয়টি অংশ বেস হিসেবে ধরা হবে। parvezlab.github.io/apps/ → 1,
    নিজস্ব ডোমেইনের রুটে (example.com/) রাখলে → 0। 404.html-এও একই মান দিন। */
 const PATH_SEGMENTS = 1;
 const FOOTER = "প্রতিটি অ্যাপ নিজস্ব লগইন ব্যবহার করে।";
 
-/* ডিফল্ট অ্যাপ তালিকা (অ্যাডমিন থেকে বদলালে ব্রাউজারের তালিকা এর ওপরে প্রাধান্য পায়) */
-const DEFAULT_APPS = [
-  { id:"coopsync", name:"CoopSync", desc:"সমবায় ব্যবস্থাপনা",
-    url:"https://script.google.com/macros/s/AKfycbwHCA-lYSDPp8AICOIfH19rchUdqYIInmBMMwaOW9JWrXPeVNdYSEySTVPuteEKjQnX/exec" }
-];
-
-/* অ্যাডমিন লগইন: SHA-256( ইউজারনেম + ":" + পাসওয়ার্ড )
-   ডিফল্ট: admin / CoopSync@2026 — অবশ্যই বদলে নিন (নিচে দেখুন) */
-const ADMIN_HASH = "04f36a1fd1654992a3944833990999656e74aa6692559ef3e490d0e977ca226e";
-
 /* ═════════════ সহায়ক ═════════════ */
 const $ = id => document.getElementById(id);
-const STORE = "hub.apps.v1", SESSION = "hub.admin";
+const STORE = "hub.apps.v1", SESSION = "hub.token";
 const COLORS = ["#0a4234","#1d3a5f","#5b2a4a","#3b4a54","#7a5a14","#0f5257","#6b3a22"];
 
-const load = () => { try { const a = JSON.parse(localStorage.getItem(STORE)); if (Array.isArray(a)) return a; } catch(e){} return DEFAULT_APPS.map(x=>({...x})); };
-const save = () => { try { localStorage.setItem(STORE, JSON.stringify(apps)); } catch(e){ toast("সংরক্ষণ করা যায়নি"); } pushServer(); };
+const load = () => { try { const a = JSON.parse(localStorage.getItem(STORE)); if (Array.isArray(a)) return a; } catch(e){} return []; };
+const cache = () => { try { localStorage.setItem(STORE, JSON.stringify(apps)); } catch(e){} };
 let apps = load();
 
 /* ═════════════ সার্ভার সিঙ্ক (Google Sheet) ═════════════ */
-const cred = () => { try { return JSON.parse(sessionStorage.getItem("hub.cred")); } catch(e){ return null; } };
+let rev = null, syncError = "", syncing = true, queue = Promise.resolve();
+const token = () => sessionStorage.getItem(SESSION);
 async function apiFetch(url, init){
-  const c = new AbortController(), t = setTimeout(() => c.abort(), 15000);
-  try { const r = await fetch(url, { ...init, signal:c.signal }); return await r.json(); } finally { clearTimeout(t); }
+  const c = new AbortController(), t = setTimeout(() => c.abort(), 25000);
+  try {
+    let text;
+    try { text = await (await fetch(url, { ...init, signal:c.signal })).text(); }
+    catch(e){ throw new Error("সার্ভারে পৌঁছানো যায়নি। ইন্টারনেট, লিংক এবং Deploy-এ Who has access: Anyone আছে কিনা দেখুন।"); }
+    try { return JSON.parse(text); }
+    catch(e){ throw new Error("সার্ভার ডেটার বদলে অন্য পাতা দিয়েছে। লিংকটি দেখুন এবং নতুন ভার্সন Deploy করুন।"); }
+  } finally { clearTimeout(t); }
 }
-const apiGet = () => apiFetch(API_URL + (API_URL.includes("?") ? "&" : "?") + "t=" + Date.now(), {});
-const apiPost = body => apiFetch(API_URL, { method:"POST", headers:{ "Content-Type":"text/plain;charset=utf-8" }, body:JSON.stringify(body) });
-function setSync(t){ const el = $("syncState"); if (el){ el.hidden = !API_URL; el.textContent = t; } }
+const viaScript = body => new Promise((res, rej) => google.script.run.withSuccessHandler(res).withFailureHandler(rej).api(body));
+let execUrl = "";
+const apiPost = body => GAS ? viaScript(body) : apiFetch(API_URL, { method:"POST", headers:{ "Content-Type":"text/plain;charset=utf-8" }, body:JSON.stringify(body) });
+function setSync(t){ const el = $("syncState"); el.hidden = false; el.textContent = t; }
 
 async function syncFromServer(){
-  if (!API_URL) return false;
+  syncing = true;
   try {
-    const d = await apiGet();
-    if (d && d.ok && Array.isArray(d.apps)){
-      if (d.apps.length || d.init){ apps = d.apps; try { localStorage.setItem(STORE, JSON.stringify(apps)); } catch(e){} }
-      setSync(d.apps.length || d.init ? "সার্ভারের সাথে সংযুক্ত" : "সার্ভারে এখনো তালিকা নেই। \"সার্ভারে পাঠান\" চাপুন।");
-      return true;
-    }
-  } catch(e){}
-  setSync("সার্ভারে পৌঁছানো যায়নি। সংরক্ষিত তালিকা দেখাচ্ছে।");
-  return false;
+    const d = GAS ? await viaScript({ action:"list" }) : await apiFetch(API_URL + "?api=1&t=" + Date.now(), {});
+    if (!d.ok || !Array.isArray(d.apps)) throw new Error("সার্ভার ত্রুটি: " + (d.error || "অজানা"));
+    apps = d.apps; rev = d.rev; execUrl = d.url || ""; syncError = ""; cache(); setSync("Google Sheet-এর সাথে সংযুক্ত");
+  } catch(e){ syncError = e.message; setSync(syncError); }
+  syncing = false;
+  return !syncError;
 }
-async function pushServer(){
-  if (!API_URL) return true;
-  const c = cred(); if (!c) return false;
-  setSync("সার্ভারে সংরক্ষণ হচ্ছে…");
-  try {
-    const d = await apiPost({ action:"save", user:c.user, pass:c.pass, apps });
-    if (d && d.ok){ setSync("সার্ভারে সংরক্ষিত"); return true; }
-    setSync("সংরক্ষণ ব্যর্থ" + (d && d.error ? ": " + d.error : ""));
-  } catch(e){ setSync("সার্ভারে পৌঁছানো যায়নি"); }
-  toast("সার্ভারে সংরক্ষণ করা যায়নি"); return false;
+/* পরপর কয়েকটি বদল একটির পর একটি সংরক্ষিত হয় */
+function save(){
+  cache(); setSync("সংরক্ষণ হচ্ছে…");
+  queue = queue.then(async () => {
+    try {
+      if (rev === null) throw new Error("তালিকা এখনো লোড হয়নি");
+      const d = await apiPost({ action:"save", token:token(), rev, apps });
+      if (d.ok){ rev = d.rev; setSync("সংরক্ষিত"); return; }
+      if (d.error === "auth"){ sessionStorage.removeItem(SESSION); route(); }
+      throw new Error(d.error === "conflict" ? "অন্য কোথাও তালিকা বদলেছে। আবার চেষ্টা করুন।" : d.error === "auth" ? "আবার সাইন ইন করুন" : d.error);
+    } catch(e){ toast("সংরক্ষণ হয়নি: " + e.message); await syncFromServer(); if (!$("admin").hidden) renderAdmin(); }
+  });
 }
 
 const colorOf = s => { let h = 0; for (const c of s) h = (h*31 + c.codePointAt(0)) >>> 0; return COLORS[h % COLORS.length]; };
@@ -354,7 +350,7 @@ const findBySlug = t => { const k = slugify(t); return apps.find(a => slugOf(a) 
     history.replaceState(null, "", BASE + path + (rest ? "?" + rest : "") + location.hash);
   }
 })();
-const relPath = (() => { try { return decodeURIComponent(location.pathname.slice(BASE.length)).replace(/index\.html$/i,"").replace(/\/+$/,""); } catch(e){ return ""; } })();
+const relPath = (() => { if (GAS) return ""; try { return decodeURIComponent(location.pathname.slice(BASE.length)).replace(/index\.html$/i,"").replace(/\/+$/,""); } catch(e){ return ""; } })();
 let adminPath = /^admin$/i.test(relPath);
 const isAdminHash = () => adminPath || /^#admin\/?$/i.test(location.hash) || /[?&]admin(=|&|$)/i.test(location.search);
 
@@ -380,7 +376,9 @@ function renderHome(){
     g.append(b);
   });
   $("empty").hidden = list.length > 0;
-  $("empty").textContent = apps.length ? "কোনো অ্যাপ পাওয়া যায়নি।" : "এখনো কোনো অ্যাপ যোগ করা হয়নি।";
+  $("emptyText").textContent = apps.length ? "কোনো অ্যাপ পাওয়া যায়নি।" : syncing ? "তালিকা লোড হচ্ছে…" : syncError || "এখনো কোনো অ্যাপ যোগ করা হয়নি।";
+  $("reload").hidden = !syncError;
+  $("stale").hidden = !(syncError && apps.length);
   $("count").textContent = apps.length + "টি অ্যাপ";
   const live = Object.keys(frames).length;
   $("openCount").textContent = live ? live + "টি চালু" : "";
@@ -414,7 +412,7 @@ function openApp(id, push){
   }
   f.el.classList.add("active");
   f.loaded ? endLoad() : startLoad(app);
-  if (push) history.pushState({ app:id }, "", appUrl(app));
+  if (push) history.pushState({ app:id }, "", GAS ? null : appUrl(app));
 }
 function goHome(){
   current = null; endLoad();
@@ -432,7 +430,7 @@ $("search").oninput = renderHome;
 /* ═════════════ রাউটিং ═════════════ */
 function route(){
   if (isAdminHash()){
-    if (sessionStorage.getItem(SESSION) === "1" && (!API_URL || cred())){ show("admin"); renderAdmin(); if (API_URL) syncFromServer().then(renderAdmin); }
+    if (token()){ show("admin"); renderAdmin(); syncFromServer().then(renderAdmin); }
     else { show("login"); setTimeout(()=>$("lu").focus(),50); }
   } else if (!current) { show("home"); renderHome(); }
 }
@@ -441,38 +439,23 @@ window.addEventListener("popstate", e => {
   if (e.state && e.state.app) { openApp(e.state.app, false); }
   else { goHome(); route(); }
 });
-function leaveAdmin(){ adminPath = false; history.replaceState({}, "", BASE); show("home"); renderHome(); }
+function leaveAdmin(){ adminPath = false; history.replaceState({}, "", GAS ? location.pathname + location.search : BASE); show("home"); renderHome(); }
 
 /* ═════════════ লগইন ═════════════ */
-let fails = 0, lockUntil = 0;
 $("loginForm").onsubmit = async e => {
   e.preventDefault();
-  const err = $("lerr"), user = $("lu").value.trim(), pass = $("lp").value;
-  if (Date.now() < lockUntil){ err.textContent = "অনেকবার ভুল হয়েছে। কিছুক্ষণ পরে চেষ্টা করুন।"; return; }
-  let ok = false;
-  if (API_URL){
-    err.textContent = "যাচাই করা হচ্ছে…";
-    try {
-      const d = await apiPost({ action:"verify", user, pass });
-      ok = !!(d && d.ok);
-      if (!ok && d && d.error && d.error !== "auth"){ err.textContent = "সার্ভার ত্রুটি: " + d.error; return; }
-    } catch(x){ err.textContent = "সার্ভারে পৌঁছানো যায়নি। ইন্টারনেট সংযোগ দেখুন।"; return; }
-  } else {
-    if (!(window.crypto && crypto.subtle)){ err.textContent = "নিরাপদ (https) সংযোগে খুলুন।"; return; }
-    ok = (await sha(user + ":" + pass)) === ADMIN_HASH;
-  }
-  if (ok){
-    fails = 0; err.textContent = ""; $("lp").value = "";
-    sessionStorage.setItem(SESSION, "1");
-    if (API_URL){ sessionStorage.setItem("hub.cred", JSON.stringify({ user, pass })); await syncFromServer(); }
-    show("admin"); renderAdmin();
-  } else {
-    fails++; err.textContent = "ইউজারনেম বা পাসওয়ার্ড সঠিক নয়।";
-    if (fails >= 5){ lockUntil = Date.now() + 30000; fails = 0; err.textContent = "৩০ সেকেন্ড পরে আবার চেষ্টা করুন।"; }
-  }
+  const err = $("lerr"), btn = e.submitter; err.textContent = "যাচাই করা হচ্ছে…"; if (btn) btn.disabled = true;
+  try {
+    const d = await apiPost({ action:"login", user:$("lu").value.trim(), pass:$("lp").value });
+    if (d.ok){
+      sessionStorage.setItem(SESSION, d.token); $("lp").value = ""; err.textContent = "";
+      await syncFromServer(); show("admin"); renderAdmin();
+    } else err.textContent = d.error === "auth" ? "ইউজারনেম বা পাসওয়ার্ড সঠিক নয়।" : d.error === "locked" ? "অনেকবার ভুল হয়েছে। ১০ মিনিট পরে চেষ্টা করুন।" : d.error;
+  } catch(x){ err.textContent = x.message; }
+  if (btn) btn.disabled = false;
 };
 $("loginCancel").onclick = leaveAdmin;
-$("logout").onclick = () => { sessionStorage.removeItem(SESSION); sessionStorage.removeItem("hub.cred"); leaveAdmin(); };
+$("logout").onclick = () => { apiPost({ action:"logout", token:token() }).catch(()=>{}); sessionStorage.removeItem(SESSION); leaveAdmin(); };
 $("toHome").onclick = leaveAdmin;
 
 /* ═════════════ অ্যাডমিন: তালিকা ও ফর্ম ═════════════ */
@@ -495,7 +478,7 @@ function renderAdmin(){
     r.append(mono(a),t,acts); box.append(r);
   });
 }
-async function copyLink(a){ const u = location.origin + appUrl(a);
+async function copyLink(a){ const u = GAS ? execUrl + "?app=" + encodeURIComponent(slugOf(a)) : location.origin + appUrl(a);
   try { await navigator.clipboard.writeText(u); toast("লিংক কপি হয়েছে"); } catch(e){ prompt("লিংকটি কপি করুন:", u); } }
 function move(i,d){ const j=i+d; if (j<0||j>=apps.length) return; [apps[i],apps[j]]=[apps[j],apps[i]]; save(); renderAdmin(); }
 function del(id){ const a = apps.find(x=>x.id===id); if (!a || !confirm(`"${a.name}" মুছে ফেলবেন?`)) return;
@@ -591,15 +574,6 @@ $("file").onchange = async e => {
     save(); resetForm(); renderAdmin(); toast("ইমপোর্ট হয়েছে");
   } catch(err){ toast("ফাইলটি সঠিক নয়"); }
 };
-$("pushAll").onclick = async () => { if (await pushServer()) toast("সার্ভারে পাঠানো হয়েছে"); };
-$("copyCfg").onclick = async () => {
-  const code = "const DEFAULT_APPS = " + JSON.stringify(apps,null,2) + ";";
-  try { await navigator.clipboard.writeText(code); toast("কোড কপি হয়েছে"); } catch(e){ prompt("কোডটি কপি করুন:", code); }
-};
-$("reset").onclick = () => { if (!confirm("তালিকা ডিফল্টে ফিরিয়ে নেবেন?")) return;
-  apps = DEFAULT_APPS.map(x=>({...x})); save(); Object.values(frames).forEach(f=>f.el.remove()); for (const k in frames) delete frames[k];
-  resetForm(); renderAdmin(); toast("ডিফল্টে ফেরানো হয়েছে"); };
-
 /* ═════════════ শুরু ═════════════ */
 $("brandName").textContent = BRAND; $("brandMark").textContent = initial(BRAND);
 $("adminIcon").hidden = !SHOW_ADMIN_ICON;
@@ -607,24 +581,21 @@ $("adminIcon").onclick = () => { location.hash = "admin"; };
 $("foot").textContent = FOOTER; document.title = BRAND;
 updPrev(); updHint();
 history.replaceState({}, "");
-if (API_URL){
-  $("pushAll").hidden = false; $("syncState").hidden = false;
-  $("bkNote").textContent = "তালিকা Google Sheet-এ সংরক্ষিত হয়, তাই সব ডিভাইসে একই দেখায়। কোনো কারণে সার্ভার খালি থাকলে \"সার্ভারে পাঠান\" চাপুন।";
-}
-const syncP = API_URL ? syncFromServer() : Promise.resolve(false);
+const syncP = syncFromServer();
+$("reload").onclick = async () => { syncing = true; syncError = ""; renderHome(); await syncFromServer(); renderHome(); };
 route();
 syncP.then(() => { if (!current && !$("home").hidden) renderHome(); });
-(function deepLink(){
-  if (isAdminHash()) return;
+function openWanted(want){
+  if (!want) return;
+  syncP.then(() => { const b = findBySlug(want); if (b) openApp(b.id, true); else toast("অ্যাপটি পাওয়া যায়নি"); });
+}
+if (GAS) google.script.url.getLocation(loc => openWanted(loc.parameter.app));
+else if (!isAdminHash()){
   const h = location.hash.length > 1 ? decodeURIComponent(location.hash.slice(1)) : "";
   const want = relPath.split("/")[0] || h || new URLSearchParams(location.search).get("app") || "";
-  if (!want) return;
-  const a = findBySlug(want);
-  history.replaceState({}, "", BASE);
-  if (a){ openApp(a.id, true); return; }
-  if (!API_URL){ toast("অ্যাপটি পাওয়া যায়নি"); return; }
-  syncP.then(() => { renderHome(); const b = findBySlug(want); if (b) openApp(b.id, true); else toast("অ্যাপটি পাওয়া যায়নি"); });
-})();
+  if (want) history.replaceState({}, "", BASE);
+  openWanted(want);
+}
 </script>
 </body>
 </html>
